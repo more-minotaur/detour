@@ -48,7 +48,13 @@ None of the cars, circuits or sounds that upstream serves only from librecorsa.o
   circuits a car drove through them. `standInWalls` (`src/lib/sim/track-colliders.ts`) builds solid walls along the
   track data's barrier lines, which `F12026CarSim` (every car) and `scripts/ai/optimize-lines.ts` use when there is no
   model.
-- No online side is configured (no accounts, lap boards or scheduled races).
+- Online lap boards: upstream's own boards (`cloudflare/api`), run by a Worker of Open Lap's own with only the boards
+  switched on (`cloudflare/openlap-board.ts`, `cloudflare/openlap-board.jsonc`), ghosts kept in its D1 database
+  instead of R2 (`migrations/0020_ghosts.sql`). The cars of the built-in packages (Open Lap's and the Pontiac) post laps
+  like the game's own cars: a board per vehicle model (the formula, GT and prototype classes), each lap naming its car
+  (`LapRecording.car`, `migrations/0019_lap_car.sql`). The boards take laps on Open Lap's circuits, and the all-cars
+  board reads only the models Open Lap's cars drive on. Weekly time trials on circuits or cars this build lacks are
+  hidden. No accounts, scheduled races, usage counts or live count.
 
 ## Rebuilding
 
@@ -81,7 +87,8 @@ for t in $(ls public/tracks | grep '^ol_'); do
   npx tsx scripts/ai/check-lines.ts --track $t --cars f12026-car,amg-gt3,lc-lmdh --ceiling 1,1.04,1.08 --write
 done
 echo '{"packages":[{"id":"test.pontiac-1958"},{"id":"openlap.cars"}]}' > public/mods/_index.json
-NEXT_PUBLIC_BASE_PATH=/detour/openlap NEXT_PUBLIC_SITE_URL=https://adish-parakh.github.io/detour/openlap npm run build
+NEXT_PUBLIC_ONLINE_API=https://openlap-board.adish-parakh.workers.dev/api \
+  NEXT_PUBLIC_BASE_PATH=/detour/openlap NEXT_PUBLIC_SITE_URL=https://adish-parakh.github.io/detour/openlap npm run build
 ```
 
 The patch leaves binary files alone, so the `git rm` line removes the upstream images and the removed pages. The icons
@@ -90,3 +97,10 @@ site's `openlap/` folder as built; copy them over upstream's before building, so
 Pontiac's `mod.json`, thumbnail and repainted `bonneville-58.glb` are in `openlap/mods/test.pontiac-1958/` as built; copy
 them over the fixture's to match this build exactly. The cars' menu pictures (`thumb.webp`, `thumbs/`) are drawn by
 `scripts/cars/openlap-thumbs.mjs` as part of `build-openlap-cars.mjs`. The built `.well-known/` folder is not published.
+
+The lap boards' Worker is deployed from the same checkout (a Cloudflare account; free plan):
+
+```bash
+npx wrangler d1 migrations apply openlap-board --remote -c cloudflare/openlap-board.jsonc
+npx wrangler deploy -c cloudflare/openlap-board.jsonc
+```

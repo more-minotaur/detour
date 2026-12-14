@@ -7,4 +7,4 @@
 :HL["/detour/openlap/_next/static/media/geist_mono_variable-s.p.3bllj9rtup7dq.woff2","font",{"crossOrigin":"","type":"font/woff2"}]
 :HL["/detour/openlap/_next/static/media/geist_variable-s.p.424k_iqqjhoh9.woff2","font",{"crossOrigin":"","type":"font/woff2"}]
 1:[["children",{"s":"__PAGE__","h":160}]]
-0:{"b":"FPU-CrezPshLRVd_B9aTF","t":{"t":{"s":"","h":80,"c":"$Q1"}}}
+0:{"b":"5awjx3uZzPA731-qDj4j5","t":{"t":{"s":"","h":80,"c":"$Q1"}}}

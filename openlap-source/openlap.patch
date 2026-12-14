@@ -1,3 +1,213 @@
+diff --git a/cloudflare/api/board.ts b/cloudflare/api/board.ts
+index 7e0aede2..bac71fbf 100644
+--- a/cloudflare/api/board.ts
++++ b/cloudflare/api/board.ts
+@@ -94,6 +94,8 @@ interface LapRow {
+   recorded_at: number;
+   /** 1 when the lap's R2 JSON carries a car setup; absent/0 on older laps and pre-0009 schemas */
+   has_setup?: number | null;
++  /** Open Lap: the built-in package's car that drove it (migrations/0019_lap_car.sql) */
++  car?: string | null;
+ }
+ 
+ /** Board row for the game: a lap without its samples */
+@@ -107,6 +109,7 @@ const entryOf = (r: LapRow) => ({
+   trackId: r.track_id,
+   recordedAt: r.recorded_at,
+   ...(r.has_setup ? { hasSetup: true } : {}),
++  ...(r.car ? { car: r.car } : {}),
+   conditions: {
+     assists: r.assists,
+     realism: r.realism,
+@@ -288,9 +291,10 @@ async function storeLap(deps: BoardDeps, rec: CheckedLap, event: string, nameKey
+     rec.sectorTimesMs[2],
+     rec.recordedAt,
+     deps.now(),
++    rec.car ?? null,
+   ];
+   const columns =
+-    "id, track_id, vehicle, physics, event, assists, realism, surface, compound, input, name_key, driver_name, driver_code, lap_time_ms, s1_ms, s2_ms, s3_ms, recorded_at, created_at";
++    "id, track_id, vehicle, physics, event, assists, realism, surface, compound, input, name_key, driver_name, driver_code, lap_time_ms, s1_ms, s2_ms, s3_ms, recorded_at, created_at, car";
+   /**
+    * One transaction: the driver's slower lap of the class goes, then this one goes in only if no lap as fast is left
+    * (one sent at the same moment may have gone in since the look above). The ids of the lap it replaced, and whether it
+@@ -492,9 +496,18 @@ async function takeLap(deps: BoardDeps, request: Request, seen: LapSeen): Promis
+  * reads the engine it ships on). The all-cars board takes every car at its own revision.
+  */
+ export function currentPhysicsByCar(base: number): Record<VehicleModelId, number> {
+-  return Object.fromEntries(VEHICLE_MODEL_IDS.map((v) => [v, revisionOnBoard(base, v)])) as Record<VehicleModelId, number>;
++  return Object.fromEntries(BOARD_VEHICLES.map((v) => [v, revisionOnBoard(base, v)])) as Record<VehicleModelId, number>;
+ }
+ 
++/**
++ * Open Lap: the vehicle models its cars drive on (the built-in packages' cars: the formula, GT3 and LMDh models, and
++ * the Pontiac's), the only ones on the all-cars board. Every model in the list costs the board's query three binds,
++ * and D1 takes at most 100 in a query, which the near-me page of every one of upstream's models went past
++ */
++const BOARD_VEHICLES: readonly VehicleModelId[] = (["f12026-car", "amg-gt3", "lc-lmdh", "vw-scirocco-gtx"] as const).filter((v) =>
++  VEHICLE_MODEL_IDS.includes(v),
++);
++
+ /**
+  * The rows of every car at its revision on the board of base revision `base` on a circuit: a WHERE clause and its
+  * binds (after the circuit and event)
+diff --git a/cloudflare/api/lap-check.ts b/cloudflare/api/lap-check.ts
+index ae2cab80..63b357f5 100644
+--- a/cloudflare/api/lap-check.ts
++++ b/cloudflare/api/lap-check.ts
+@@ -4,7 +4,8 @@
+  */
+ import { lapPlausibilityProblem } from "../../src/lib/sim/lap-plausibility";
+ import { isPointToPointTrack } from "../../src/lib/track-kinds";
+-import { LAP_SAMPLE_STRIDE, OFF_BOARD_VEHICLES, parseLapConditions, type LapConditions, type LapRecording } from "../../src/lib/sim/lap-types";
++import { isBoardModCar, LAP_SAMPLE_STRIDE, OFF_BOARD_VEHICLES, parseLapConditions, type LapConditions, type LapRecording } from "../../src/lib/sim/lap-types";
++import { OPENLAP_REAL_TRACKS } from "../../src/lib/openlap-real-tracks";
+ import { parseSharedSetup, type SharedCarSetup } from "../../src/lib/sim/setup-share";
+ import { isVehicleModelId } from "../../src/types/f1";
+ import trackIndex from "../../public/tracks/index.json";
+@@ -24,7 +25,20 @@ export const TRACK_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+  * The circuits the game ships, unlisted ones included (a modder's circuit tried on the live site): a lap on any other
+  * id, a mod package's circuit or one made up, starts no board
+  */
+-export const SHIPPED_CIRCUITS: ReadonlySet<string> = new Set((trackIndex as { id: string }[]).map((t) => t.id));
++export const SHIPPED_CIRCUITS: ReadonlySet<string> = new Set([
++  ...(trackIndex as { id: string }[]).map((t) => t.id),
++  // Open Lap's circuits (src/lib/track-registry.ts): the Test Pad, its own eight and the real-layout ones
++  "test_pad",
++  "brindle_speedway",
++  "copperknot",
++  "windrow_park",
++  "halcyon_ring",
++  "saltmarsh",
++  "cinderfell",
++  "port_lumen",
++  "tarnwater",
++  ...OPENLAP_REAL_TRACKS.map((t) => t.id),
++]);
+ 
+ const isRecord = (value: unknown): value is Record<string, unknown> =>
+   typeof value === "object" && value !== null && !Array.isArray(value);
+@@ -102,7 +116,7 @@ export function checkLap(raw: unknown): LapCheck {
+   }
+   // The samples agree with each other: the lap closes (a hill climb's run does not), and speed, positions and track
+   // distance match, and the car gains speed no faster than it can
+-  const problem = lapPlausibilityProblem(samples, { open: isPointToPointTrack(trackId), vehicle });
++  const problem = lapPlausibilityProblem(samples, { open: isPointToPointTrack(trackId), vehicle, modCar: isBoardModCar(raw.car as string) });
+   if (problem) return bad(problem);
+ 
+   // Optional car setup: strictly validated and clamped server-side.
+@@ -133,6 +147,8 @@ export function checkLap(raw: unknown): LapCheck {
+       data: samples,
+       conditions,
+       ...(setup ? { setup } : {}),
++      // Open Lap: the built-in package's car that drove it, shown on the board's row
++      ...(isBoardModCar(raw.car as string) ? { car: raw.car as string } : {}),
+     },
+   };
+ }
+diff --git a/cloudflare/migrations/0019_lap_car.sql b/cloudflare/migrations/0019_lap_car.sql
+new file mode 100644
+index 00000000..ca33967a
+--- /dev/null
++++ b/cloudflare/migrations/0019_lap_car.sql
+@@ -0,0 +1,3 @@
++-- Open Lap: the car of a built-in mod package that drove a lap (src/lib/sim/lap-types.ts `LapRecording.car`), e.g.
++-- mod:openlap.cars/arrow. Its board is its vehicle model's (one per class); the row says which car it was.
++ALTER TABLE laps ADD COLUMN car TEXT;
+diff --git a/cloudflare/migrations/0020_ghosts.sql b/cloudflare/migrations/0020_ghosts.sql
+new file mode 100644
+index 00000000..522fd5ea
+--- /dev/null
++++ b/cloudflare/migrations/0020_ghosts.sql
+@@ -0,0 +1,6 @@
++-- Open Lap: each board lap's ghost (its LapRecording JSON, keyed laps/<id>.json as in R2), kept in D1 so the boards'
++-- Worker (cloudflare/openlap-board.ts) needs no R2 bucket
++CREATE TABLE IF NOT EXISTS ghosts (
++  key TEXT PRIMARY KEY,
++  body TEXT NOT NULL
++);
+diff --git a/cloudflare/openlap-board.jsonc b/cloudflare/openlap-board.jsonc
+new file mode 100644
+index 00000000..2d89d756
+--- /dev/null
++++ b/cloudflare/openlap-board.jsonc
+@@ -0,0 +1,30 @@
++// Open Lap's online lap boards (cloudflare/openlap-board.ts): upstream's API with only the boards on.
++//   npx wrangler d1 create openlap-board -c cloudflare/openlap-board.jsonc   (once; its id goes in database_id below)
++//   npx wrangler d1 migrations apply openlap-board --remote -c cloudflare/openlap-board.jsonc
++//   npx wrangler deploy -c cloudflare/openlap-board.jsonc
++// The game is built with NEXT_PUBLIC_ONLINE_API set to this Worker's address plus /api.
++{
++  "$schema": "../node_modules/wrangler/config-schema.json",
++  "name": "openlap-board",
++  "main": "openlap-board.ts",
++  "compatibility_date": "2026-10-01",
++  "workers_dev": true,
++  "d1_databases": [
++    {
++      "binding": "BOARD_DB",
++      "database_name": "openlap-board",
++      "database_id": "e772cac4-51ba-4d6e-9516-b81d1810ecd6",
++      "migrations_dir": "migrations"
++    }
++  ],
++  // Only the boards. DEV_ORIGINS: the site that may call it (the game on GitHub Pages)
++  "vars": {
++    "ONLINE_BOARD": "on",
++    "ONLINE_ROOMS": "off",
++    "ONLINE_RACES": "off",
++    "ONLINE_USAGE": "off",
++    "ONLINE_LIVE": "off",
++    "ONLINE_ACCOUNTS": "off",
++    "DEV_ORIGINS": "https://more-minotaur.github.io,https://adish-parakh.github.io"
++  }
++}
+diff --git a/cloudflare/openlap-board.ts b/cloudflare/openlap-board.ts
+new file mode 100644
+index 00000000..a464e3a1
+--- /dev/null
++++ b/cloudflare/openlap-board.ts
+@@ -0,0 +1,40 @@
++/**
++ * Open Lap's online lap boards: upstream's API (cloudflare/api) on a Worker of its own, with only the lap boards
++ * switched on (openlap-board.jsonc). The game, served from GitHub Pages, calls it across origins (DEV_ORIGINS lists
++ * the site), and reads `GET /api/config`, which says the boards are on and everything else off, so rooms keep pairing
++ * through the public PeerJS broker as before.
++ *
++ * Ghosts (each board lap's samples) go in the board's own D1 database (migrations/0020_ghosts.sql) instead of an R2
++ * bucket, so the Worker needs nothing but D1. A ghost is about 120 KB; D1 holds a row up to 2 MB.
++ */
++import { handleApi } from "./api/index";
++import type { D1Database, Env, R2Bucket } from "./api/types";
++
++/** An R2 bucket's get, put and delete, on a D1 table */
++function d1Ghosts(db: D1Database): R2Bucket {
++  return {
++    async get(key) {
++      const row = await db.prepare("SELECT body FROM ghosts WHERE key = ?").bind(key).first<{ body: string }>();
++      return row ? { text: async () => row.body } : null;
++    },
++    async put(key, value) {
++      await db.prepare("INSERT INTO ghosts (key, body) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET body = excluded.body").bind(key, value).run();
++    },
++    async delete(keys) {
++      const list = Array.isArray(keys) ? keys : [keys];
++      for (let i = 0; i < list.length; i += 50) {
++        const chunk = list.slice(i, i + 50);
++        await db.prepare(`DELETE FROM ghosts WHERE key IN (${chunk.map(() => "?").join(", ")})`).bind(...chunk).run();
++      }
++    },
++  };
++}
++
++export default {
++  async fetch(request: Request, env: Env): Promise<Response> {
++    const url = new URL(request.url);
++    if (url.pathname !== "/api" && !url.pathname.startsWith("/api/")) return new Response("Open Lap lap boards", { status: 404 });
++    const withGhosts: Env = env.BOARD_DB && !env.GHOSTS ? { ...env, GHOSTS: d1Ghosts(env.BOARD_DB) } : env;
++    return handleApi(request, withGhosts, url);
++  },
++};
 diff --git a/next.config.ts b/next.config.ts
 index 60eb4197..02770ecc 100644
 --- a/next.config.ts
@@ -4749,10 +4959,88 @@ deleted file mode 100644
 index a83cdf1f..00000000
 Binary files a/src/app/twitter-image.jpg and /dev/null differ
 diff --git a/src/components/LibreCorsaSimulator.tsx b/src/components/LibreCorsaSimulator.tsx
-index ebd7eb18..6aee311a 100644
+index ebd7eb18..b8b34547 100644
 --- a/src/components/LibreCorsaSimulator.tsx
 +++ b/src/components/LibreCorsaSimulator.tsx
-@@ -3296,9 +3296,8 @@ export const LibreCorsaSimulator: React.FC<LibreCorsaSimulatorProps> = ({ trackI
+@@ -50,7 +50,7 @@ import { RaceRulesBanner } from "@/components/hud/RaceRulesBadges";
+ import { weeklyRaceTerms } from "@/lib/sim/session-race-setup";
+ import { MultiplayerRace } from "@/lib/sim/race-session";
+ import { GhostPlayer } from "@/lib/sim/lap-recorder";
+-import { currentBoardBase, lapBoardClass, lapConditionsNow, lapGoesOnBoards, lapHasModContent, type LapConditions, type LapRecording, type LapSummaryData, type LeaderboardEntry } from "@/lib/sim/lap-types";
++import { currentBoardBase, isBoardModCar, lapBoardClass, lapConditionsNow, lapGoesOnBoards, lapHasModContent, type LapConditions, type LapRecording, type LapSummaryData, type LeaderboardEntry } from "@/lib/sim/lap-types";
+ import { exportLapFile, importLapFile, listBestLaps, loadBestLap, loadLatestLap, saveBestLapIfFaster, saveLatestLap } from "@/lib/sim/ghost-store";
+ import { recordDrivingTime, recordLapDistance } from "@/lib/sim/driver-stats";
+ import { sectorSplitsFromSamples, selectCarBestLap, type SessionLapEntry } from "@/lib/sim/lap-analysis";
+@@ -179,6 +179,14 @@ import { physicalVerticalFovDeg, screenRig, tripleFits } from "@/lib/display/scr
+ import { accountActions, getAccountState, useAccountState } from "@/lib/account/account-store";
+ 
+ const DEFAULT_ASSIST_PRESET: AssistPreset = DEFAULT_PLAYER_SETTINGS.assistPreset;
++
++/**
++ * Open Lap: a car of a mod package other than the built-in ones (lap-types.ts `BOARD_MOD_PACKAGES`). Such a car keeps no
++ * best and puts nothing on the boards; the built-in packages' cars keep theirs as their vehicle model's, like the
++ * game's own cars
++ */
++const ownModCar = (id: CarId): boolean => Boolean(carById(id).mod) && !isBoardModCar(id);
++
+ /** A lap record's car: records are per vehicle model, named after its first car */
+ // The rigid-body model's board holds the laps of every ported F1 car on it, and the model has no car of its own
+ /**
+@@ -1589,7 +1597,7 @@ export const LibreCorsaSimulator: React.FC<LibreCorsaSimulatorProps> = ({ trackI
+     setLocalLaps(local);
+     setBoardVersion((v) => v + 1);
+     // A mod car keeps no best (its laps would stand in its vehicle model's)
+-    setAllTimeBestLap(carById(carIdRef.current).mod ? null : selectCarBestLap(all, trackId, vehicleNow));
++    setAllTimeBestLap(ownModCar(carIdRef.current) ? null : selectCarBestLap(all, trackId, vehicleNow));
+   }, [trackId]);
+ 
+   /** Races the personal best of this car as the ghost, replacing whichever lap was chosen */
+@@ -1597,7 +1605,7 @@ export const LibreCorsaSimulator: React.FC<LibreCorsaSimulatorProps> = ({ trackI
+     // A ghost picked (or another car's PB requested) while this one loads wins over it
+     const req = ++ghostReqRef.current;
+     // A mod car keeps no best (its laps would stand in its vehicle model's): it starts the session with none
+-    if (carById(carIdRef.current).mod) {
++    if (ownModCar(carIdRef.current)) {
+       ghostSourceRef.current = "pb";
+       session?.setGhost(null);
+       session?.lapRecorder.setContext({ personalBestMs: null });
+@@ -1650,7 +1658,7 @@ export const LibreCorsaSimulator: React.FC<LibreCorsaSimulatorProps> = ({ trackI
+         setSessionLaps((prev) => [{ recording, valid, lapNumber: summary.lapNumber }, ...prev].slice(0, 20));
+         setLatestLap(recording);
+         // A mod car's laps would be kept as its vehicle model's
+-        if (!carById(carIdRef.current).mod) {
++        if (!ownModCar(carIdRef.current)) {
+           if (valid) setAllTimeBestLap((prev) => (!prev || recording.lapTimeMs < prev.lapTimeMs ? recording : prev));
+           void saveLatestLap(recording);
+         }
+@@ -1667,7 +1675,7 @@ export const LibreCorsaSimulator: React.FC<LibreCorsaSimulatorProps> = ({ trackI
+       if (activeTrialRef.current) setTrialUpload(null);
+       // A lap of the time trial that is never sent says why on its panel (#9)
+       const lapTrial = trialOfLap(activeTrialRef.current, recording);
+-      const skipped = lapTrial ? trialLapSkipped(summary, Boolean(carById(carIdRef.current).mod) || !lapGoesOnBoards(recording)) : null;
++      const skipped = lapTrial ? trialLapSkipped(summary, Boolean(ownModCar(carIdRef.current)) || !lapGoesOnBoards(recording)) : null;
+       if (lapTrial && skipped) showTrialUpload(lapTrial.id, recording, skipped);
+       // Every lap the player drove counts towards the circuit's laps driven, a cut one too
+       if (!summary.autopilot) countUsageLap();
+@@ -1680,7 +1688,7 @@ export const LibreCorsaSimulator: React.FC<LibreCorsaSimulatorProps> = ({ trackI
+       const submitReq = submitReqRef.current;
+       // A mod car shares its vehicle model's id: its laps (on another body, or physics of its own) would stand in that
+       // model's bests and ghosts, so they stay this session's only. A mod circuit's laps keep their own id and are saved
+-      if (carById(carIdRef.current).mod) return;
++      if (ownModCar(carIdRef.current)) return;
+       void saveBestLapIfFaster(recording)
+         .then((saved) => {
+           if (saved) {
+@@ -2947,7 +2955,7 @@ export const LibreCorsaSimulator: React.FC<LibreCorsaSimulatorProps> = ({ trackI
+ 
+   // A car change brings back that car's personal-best ghost and leaderboard. Bests are kept per vehicle model, so the
+   // model's cars share one; a mod car (which keeps none) is a car of its own
+-  const pbOwner = carById(carId).mod ? carId : vehicleModel;
++  const pbOwner = ownModCar(carId) ? carId : vehicleModel;
+   useEffect(() => {
+     void loadPbGhost();
+     void refreshLeaderboard();
+@@ -3296,9 +3304,8 @@ export const LibreCorsaSimulator: React.FC<LibreCorsaSimulatorProps> = ({ trackI
      const read = readPromptState(store);
      const state = recordDriveDay(read, driveTime.current.ms, now);
      // My own line, under the modders', for regular players (support-prompt.ts): it opens the support page
@@ -4764,6 +5052,40 @@ index ebd7eb18..6aee311a 100644
      const note = promptFor(items, driveTime.current.ms, state, now, own);
      const showNote = () => {
        if (!note) {
+@@ -3947,7 +3954,9 @@ export const LibreCorsaSimulator: React.FC<LibreCorsaSimulatorProps> = ({ trackI
+                       loadBoard: loadMiddleGearBoard,
+                       onDrive: () => queueGuard("timeTrial", handleDriveMiddleGear),
+                     },
+-                  ],
++                    // Open Lap: a trial on a circuit or car this build doesn't ship is left out (the menu hides the
++                    // entry with none)
++                  ].filter((trial) => trial.available),
+                   boardVersion,
+                   driverName: settings.profile.name,
+                   driverNameGenerated: needsDriverNamePrompt(settings.profile),
+diff --git a/src/components/board/OnlineBoard.tsx b/src/components/board/OnlineBoard.tsx
+index bd4107b9..5bb6a8f6 100644
+--- a/src/components/board/OnlineBoard.tsx
++++ b/src/components/board/OnlineBoard.tsx
+@@ -83,7 +83,7 @@ export interface OnlineBoardProps {
+   /** Said when the board has no laps at all, in place of the default line */
+   emptyText?: string;
+   /** A car's short name and class colour, for the rows of every car's board */
+-  carTag: (vehicle: VehicleModelId) => BoardCarTag;
++  carTag: (vehicle: VehicleModelId, car?: string) => BoardCarTag;
+   /** The player's name: marks their row and finds their place */
+   driverName?: string;
+   /** Changes when the board may have changed (a lap went up): it is read again */
+@@ -377,7 +377,8 @@ export const OnlineBoard: React.FC<OnlineBoardProps> = ({
+   const fetchedBadges = useDriverBadges((shown?.entries ?? []).map((e) => e.name));
+   const rows: BoardRow[] = (shown?.entries ?? []).map((e, i) => {
+     const pos = offset + i + 1;
+-    const tag = car === ALL_CARS ? carTag(e.vehicle) : null;
++    // Open Lap: a board holds a class, so each lap of a built-in package's car says which car drove it
++    const tag = e.car ? carTag(e.vehicle, e.car) : car === ALL_CARS ? carTag(e.vehicle) : null;
+     const rowKey = e.id ?? `${e.code}-${e.recordedAt}-${pos}`;
+     const canApply = Boolean(onApplySetup && e.hasSetup && (!myCar || e.vehicle === myCar.vehicle));
+     const setupBtn = canApply ? (
 diff --git a/src/components/menu/TitleMenu.tsx b/src/components/menu/TitleMenu.tsx
 index e9c54c82..e242bc71 100644
 --- a/src/components/menu/TitleMenu.tsx
@@ -5133,6 +5455,31 @@ index ba48f4ac..722b3c27 100644
          ) : null}
        </div>
      </div>
+diff --git a/src/lib/cars/board-tag.ts b/src/lib/cars/board-tag.ts
+index 99b7264a..0cb18a47 100644
+--- a/src/lib/cars/board-tag.ts
++++ b/src/lib/cars/board-tag.ts
+@@ -5,12 +5,18 @@
+ import type { VehicleModelId } from "@/types/f1";
+ import type { PaletteColor } from "@/components/ui/Badge";
+ import { CLASS_COLORS, type CarClassCode } from "@/components/ui/badges/class-colors";
+-import { anyCarForVehicle, type CarClassId } from "./car-registry";
++import { anyCarForVehicle, carById, isCarId, type CarClassId } from "./car-registry";
+ 
+ const CLASS_CODE: Record<CarClassId, CarClassCode> = { f1: "openWheel", gt3: "gt3", proto: "proto", classic: "classic", road: "road" };
+ 
+ /** The rigid-body model's board holds the ported F1 team cars, which have no car of their own */
+-export function carBoardTag(vehicle: VehicleModelId): { label: string; color: PaletteColor } {
++export function carBoardTag(vehicle: VehicleModelId, carId?: string): { label: string; color: PaletteColor } {
++  // Open Lap: a lap of a built-in package's car (lap-types.ts `LapRecording.car`) names that car
++  if (carId && isCarId(carId)) {
++    const own = carById(carId);
++    // Its name without the maker's ("Open Lap Arrow": Arrow), as every Open Lap car wears the same badge
++    return { label: own.title.replace(/^Open Lap /, ""), color: CLASS_COLORS[CLASS_CODE[own.classId] ?? "road"].color };
++  }
+   const car = vehicle === "f12026-car" ? undefined : anyCarForVehicle(vehicle);
+   if (!car) return { label: vehicle === "f12026-car" ? "F1 teams" : vehicle, color: CLASS_COLORS.openWheel.color };
+   return { label: car.badge, color: CLASS_COLORS[CLASS_CODE[car.classId] ?? "road"].color };
 diff --git a/src/lib/mods/mod-manifest.ts b/src/lib/mods/mod-manifest.ts
 index dc20c240..66edda4b 100644
 --- a/src/lib/mods/mod-manifest.ts
@@ -5147,6 +5494,56 @@ index dc20c240..66edda4b 100644
  
  /**
   * `author.name`: lowercase, the author's name first so two modders' packages never share an id. With a local id, a
+diff --git a/src/lib/net/board-client.ts b/src/lib/net/board-client.ts
+index 87876900..ee3eded5 100644
+--- a/src/lib/net/board-client.ts
++++ b/src/lib/net/board-client.ts
+@@ -12,7 +12,7 @@
+  */
+ import { text as t } from "@/lib/text";
+ import { isVehicleModelId, type AssistPreset, type VehicleModelId } from "@/types/f1";
+-import { currentBoardBase, lapPhysicsVersion, MAX_LAP_REVISION, parseLapConditions, revisionOnBoard, type LeaderboardEntry } from "@/lib/sim/lap-types";
++import { currentBoardBase, isBoardModCar, lapPhysicsVersion, MAX_LAP_REVISION, parseLapConditions, revisionOnBoard, type LeaderboardEntry } from "@/lib/sim/lap-types";
+ import type { SimRealism } from "@/lib/sim/sim-realism";
+ import { getOnlineConfig, onlineUrl } from "./online-config";
+ 
+@@ -126,6 +126,7 @@ export function parseBoardEntry(
+   };
+   if (typeof raw.id === "string") entry.id = raw.id;
+   if (raw.hasSetup === true) entry.hasSetup = true;
++  if (isBoardModCar(raw.car as string)) entry.car = raw.car as string;
+   return entry;
+ }
+ 
+diff --git a/src/lib/net/leaderboard.ts b/src/lib/net/leaderboard.ts
+index 1ce4dfb6..24abb7df 100644
+--- a/src/lib/net/leaderboard.ts
++++ b/src/lib/net/leaderboard.ts
+@@ -344,6 +344,7 @@ export function lapToEntry(rec: LapRecording, source: "local" | "remote", id?: s
+   };
+   if (rec.conditions) entry.conditions = { ...rec.conditions };
+   if (id !== undefined) entry.id = id;
++  if (rec.car) entry.car = rec.car;
+   if (rec.setup) {
+     entry.hasSetup = true;
+     entry.setup = rec.setup;
+@@ -402,6 +403,7 @@ function toWirePayload(rec: LapRecording & { conditions: LapConditions }): LapRe
+     data: rec.data,
+     conditions: { ...rec.conditions },
+     ...(rec.setup ? { setup: rec.setup } : {}),
++    ...(rec.car ? { car: rec.car } : {}),
+   };
+ }
+ 
+@@ -424,7 +426,7 @@ export async function submitLap(rec: LapRecording, opts: { event?: string } = {}
+   // Only the physics and the circuit as they are now take laps (a lap queued from before an update stays off)
+   if (!isCurrentLapPhysics(valid.vehicle, valid.conditions.physicsVersion, valid.trackId)) return { ok: false, error: OLDER_PHYSICS_LAP };
+   // The board refuses a lap whose samples don't agree with each other; say so before uploading
+-  const problem = lapPlausibilityProblem(valid.data, { open: isPointToPointTrack(valid.trackId), vehicle: valid.vehicle });
++  const problem = lapPlausibilityProblem(valid.data, { open: isPointToPointTrack(valid.trackId), vehicle: valid.vehicle, modCar: Boolean(valid.car) });
+   if (problem) return { ok: false, error: problem };
+   const body: Record<string, unknown> = { rec: toWirePayload({ ...valid, conditions: valid.conditions }), driverKey: getOrCreateDriverKey() };
+   if (opts.event) body.event = opts.event;
 diff --git a/src/lib/openlap-real-tracks.ts b/src/lib/openlap-real-tracks.ts
 new file mode 100644
 index 00000000..143444b3
@@ -6055,6 +6452,107 @@ index 0df08a15..f7cce97c 100644
    public get onTrackColliders(): boolean {
      return this.onColliders;
    }
+diff --git a/src/lib/sim/lap-plausibility.ts b/src/lib/sim/lap-plausibility.ts
+index 5f73e6a5..d0aae34c 100644
+--- a/src/lib/sim/lap-plausibility.ts
++++ b/src/lib/sim/lap-plausibility.ts
+@@ -131,11 +131,13 @@ export function sustainedAccelG(data: readonly number[]): number {
+ /**
+  * Null when the samples are consistent, else the reason they are not. `data` is the flattened LapRecording.data;
+  * `open`: a point-to-point course's run, which ends at a finish line away from its start (track-kinds.ts);
+- * `vehicle`: the car it was driven in, whose acceleration it must not beat (`MAX_SUSTAINED_ACCEL_G`)
++ * `vehicle`: the car it was driven in, whose acceleration it must not beat (`MAX_SUSTAINED_ACCEL_G`); `modCar`: driven in
++ * a built-in package's car on that model (lap-types.ts `LapRecording.car`), which may have more power for its weight
++ * (Open Lap's physics files): the limit is a third higher
+  */
+ export function lapPlausibilityProblem(
+   data: readonly number[],
+-  opts: { open?: boolean; vehicle?: VehicleModelId } = {}
++  opts: { open?: boolean; vehicle?: VehicleModelId; modCar?: boolean } = {}
+ ): string | null {
+   const S = LAP_SAMPLE_STRIDE;
+   const n = Math.floor(data.length / S);
+@@ -165,7 +167,7 @@ export function lapPlausibilityProblem(
+   if (Math.abs(path - maxS) > MAX_TRACK_PATH_MISMATCH * path + TRACK_PATH_MARGIN_M) {
+     return "Distance driven does not match the lap length";
+   }
+-  if (opts.vehicle && sustainedAccelG(data) > MAX_SUSTAINED_ACCEL_G[opts.vehicle]) {
++  if (opts.vehicle && sustainedAccelG(data) > MAX_SUSTAINED_ACCEL_G[opts.vehicle] * (opts.modCar ? 4 / 3 : 1)) {
+     return "The car gains speed faster than it can";
+   }
+   return null;
+diff --git a/src/lib/sim/lap-recorder.ts b/src/lib/sim/lap-recorder.ts
+index 1a7634fb..0f7fb5af 100644
+--- a/src/lib/sim/lap-recorder.ts
++++ b/src/lib/sim/lap-recorder.ts
+@@ -4,7 +4,7 @@
+  * Also validates untrusted recordings (imported files, downloads) before they are used.
+  */
+ import { foldVehicleModelId, isVehicleModelId, type AssistPreset, type CarTelemetry, type TireCompound, type VehicleModelId } from "@/types/f1";
+-import { ASSIST_PRESETS, LAP_SAMPLE_STRIDE, lapPhysicsVersion, parseLapConditions, type LapInput } from "./lap-types";
++import { ASSIST_PRESETS, isBoardModCar, LAP_SAMPLE_STRIDE, lapPhysicsVersion, parseLapConditions, type LapInput } from "./lap-types";
+ import { parseSharedSetup } from "./setup-share";
+ import { SIM_REALISM_LEVELS, type SimRealism } from "./sim-realism";
+ import type { CornerStat, LapConditions, LapRecording, LapSample, LapSummaryData } from "./lap-types";
+@@ -447,7 +447,9 @@ export class LapRecorder {
+         return acc;
+       }, []),
+     };
+-    if (this.modCar || this.trackId.startsWith("mod:")) recording.mod = true;
++    // Open Lap: a built-in package's car is kept as the game's own, with its id on the lap
++    if (this.trackId.startsWith("mod:") || (this.modCar && !isBoardModCar(this.modCar))) recording.mod = true;
++    else if (isBoardModCar(this.modCar)) recording.car = this.modCar;
+     if (this.lapConditions) {
+       recording.conditions = { ...this.lapConditions };
+       const used = this.mostUsedInput();
+@@ -715,6 +717,7 @@ export function validateLapRecording(raw: unknown): LapRecording | null {
+   };
+   if (conditions) out.conditions = conditions;
+   if (r.mod === true) out.mod = true;
++  else if (isBoardModCar(r.car as string)) out.car = r.car as string;
+   // The circuit version the lap was driven on (optional: older laps and downloaded ghosts lack it)
+   if (typeof r.trackGeometry === "string" && /^[0-9a-f]{8}$/.test(r.trackGeometry)) out.trackGeometry = r.trackGeometry;
+   if (finite(r.trackLengthM) && r.trackLengthM > 100 && r.trackLengthM < 100_000) out.trackLengthM = r.trackLengthM;
+diff --git a/src/lib/sim/lap-types.ts b/src/lib/sim/lap-types.ts
+index 18c80113..f9979cc0 100644
+--- a/src/lib/sim/lap-types.ts
++++ b/src/lib/sim/lap-types.ts
+@@ -413,8 +413,26 @@ export interface LapRecording {
+    * sent to a board (`lapGoesOnBoards`). The wire form leaves it out
+    */
+   mod?: true;
++  /**
++   * The car of a mod package this build ships (`BOARD_MOD_PACKAGES`), e.g. `mod:openlap.cars/arrow`: such a lap goes on
++   * its vehicle model's boards like any other, and the board shows which of the model's cars drove it
++   */
++  car?: string;
+ }
+ 
++/**
++ * Open Lap: the mod packages built into the game (its own cars and the Pontiac). Their cars are the game's cars, so
++ * their laps are kept as bests and go on the online boards: one board per vehicle model (the class), each lap with its
++ * car. Laps with any other mod package's car stay the player's own
++ */
++export const BOARD_MOD_PACKAGES: readonly string[] = ["openlap.cars", "test.pontiac-1958"];
++const BOARD_CAR_RE = /^mod:([a-z0-9][a-z0-9.-]{0,63})\/[a-z0-9][a-z0-9_-]{0,63}$/;
++/** Whether a car id is one of the built-in packages' cars */
++export const isBoardModCar = (id: string | null | undefined): id is string => {
++  const m = typeof id === "string" ? BOARD_CAR_RE.exec(id) : null;
++  return m !== null && BOARD_MOD_PACKAGES.includes(m[1]);
++};
++
+ /**
+  * Vehicle models with no online board: a preview car's (`CarDefinition.preview`), driven only by its link while it is
+  * being built. Its laps stay the player's own, as a mod car's do, and the board's lap check refuses them too
+@@ -481,6 +499,8 @@ export interface LeaderboardEntry {
+   id?: string;
+   /** True when the lap carries a saved car setup that other drivers can apply */
+   hasSetup?: boolean;
++  /** The built-in package's car that drove the lap (`LapRecording.car`), when it was one */
++  car?: string;
+   /** Inline setup on locally loaded entries (remote entries load theirs on demand via `/api/laps/<id>`) */
+   setup?: SharedCarSetup;
+ }
 diff --git a/src/lib/sim/track-colliders.ts b/src/lib/sim/track-colliders.ts
 index 6a67e027..5ee4e8f5 100644
 --- a/src/lib/sim/track-colliders.ts
