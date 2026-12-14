@@ -2,13 +2,14 @@
 // Own files: fresh from the network when there is one, otherwise the saved copy.
 // Libraries, map data and fonts from other sites never change, so the saved copy is used first.
 
-const CACHE = 'detour-v24';
+const CACHE = 'detour-v25';
 
 const OWN = [
   './',
   'index.html',
   'hub.css',
   'hub.js',
+  'relay.js',
   'icon.svg',
   'manifest.webmanifest',
   'icons/icon-180.png',

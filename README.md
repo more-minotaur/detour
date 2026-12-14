@@ -15,12 +15,15 @@ Five in a Row, Noughts & Crosses, Dots & Boxes, Mancala, Sea Battle, Pairs, Air 
 Light Trails, Sumo Push, Archery Duel, Penalty Shootout, Tug of War, Quick Draw and High Roller (play chips only).
 They share one page shell, `duo/shell.js` and `duo/shell.css`.
 
-Online play links the two devices directly. Where a network blocks that (many school and office networks do), the
-pair meets at a relay instead: `worker/duo-relay.js`, a Cloudflare Worker that passes their messages over a secure
-web socket. Canvases then travel as a few pictures a second rather than video, so turn-based games play normally and
-action games are choppy. Deploy it with `npx wrangler deploy -c duo-relay.toml` from `worker/`; its address is `RELAY`
-in `duo/online.js`. To try it locally, run `npx wrangler dev -c duo-relay.toml --port 8787` and open a game with
-`?relay` added, which skips the direct link.
+Online play (the head-to-head games, the table games and Byway's convoys) links devices directly where it can.
+Where a network blocks that, as many school and office networks do, the devices meet at a relay instead:
+`worker/duo-relay.js`, a Cloudflare Worker that passes their messages over a secure web socket, reached through
+`relay.js`. In the head-to-head games canvases then travel as a few pictures a second rather than video, so
+turn-based games play normally and action games are choppy. Deploy the relay with
+`npx wrangler deploy -c duo-relay.toml` from `worker/`; its address is in `relay.js` and `duo/online.js`. To try it
+locally, run `npx wrangler dev -c duo-relay.toml --port 8787` and open a game with `?relay` added, which skips the
+direct link. Convoys fall back to the public ntfy.sh service if the relay can't be reached, but it allows each network
+only a few messages, so a convoy on it does not last long.
 
 Plain HTML, CSS and JavaScript; no build step. Open `index.html` through any web server.
 

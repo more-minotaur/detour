@@ -2,7 +2,10 @@
 // each on their own device, with computer players filling any empty seats.
 // One device hosts. It runs the game and sends every player a picture of the table holding only
 // what that player may see, so hidden cards never reach another device. Players send back their
-// actions. Devices link directly through PeerJS; the room code is only used to find each other.
+// actions. Devices link directly through PeerJS where they can; the room code is only used to find
+// each other. Many school and office networks block direct links, so the host also holds the room
+// open at the relay (worker/duo-relay.js, through ../relay.js) and a guest who can't link directly
+// joins there instead: the same messages over an ordinary secure web socket.
 //
 // A game calls Party.init({ id, title, prefix, help, hint, host(ctx), build(ui) }):
 //   host(ctx)  -> { run(): async, view(seat): object }   runs on the hosting device only
@@ -17,6 +20,12 @@
   const BOTS = ['Ada', 'Bruno', 'Cleo', 'Dmitri', 'Esme', 'Felix', 'Gia', 'Hugo'];
   const TURN_MS = 45000;
   const SILENT_MS = 14000;
+  const DIRECT_WAIT = 7000;   // how long to try for a direct link before using the relay
+  const FORCE_RELAY = new URLSearchParams(location.search).has('relay'); // ?relay skips the direct link, for testing
+  // relay.js sits at the top of the site, one folder above this file.
+  const RELAY_SRC = document.currentScript && document.currentScript.src ? new URL('../relay.js', document.currentScript.src).href : '../relay.js';
+  // What a host can say no with. These are answers, not failed links, so no other route is tried.
+  const REFUSALS = ['old', 'full', 'started', 'removed'];
 
   const el = (tag, cls, text) => {
     const n = document.createElement(tag);
@@ -40,6 +49,20 @@
   const clean = (name) => String(name == null ? '' : name).replace(/\s+/g, ' ').trim().slice(0, 14);
   const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
   const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
+  const typed = (type) => Object.assign(new Error(type), { type });
+  // Gives up on a promise that takes too long (a blocked script can hang rather than fail).
+  const within = (promise, ms) => new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(typed('timeout')), ms);
+    promise.then((v) => { clearTimeout(timer); resolve(v); }, (err) => { clearTimeout(timer); reject(err); });
+  });
+  // Names this device to the host at the relay, so the host can tell its guests' messages apart.
+  // Made once per page load and told to nobody but the host.
+  const RELAY_ID = (() => {
+    const chars = 'abcdefghijklmnopqrstuvwxyz0123456789';
+    let nums = Array.from({ length: 20 }, () => Math.floor(Math.random() * 1e9));
+    try { nums = Array.from(crypto.getRandomValues(new Uint32Array(20))); } catch { /* an old browser */ }
+    return nums.map((n) => chars[n % chars.length]).join('');
+  })();
 
   const Party = (window.Party = { el, button, clamp });
 
@@ -154,9 +177,11 @@
 
     let role = 'host';     // this device runs a table ('host') or sits at someone else's ('guest')
     let view = null;       // the latest picture of the table, as this player may see it
-    let peer = null;
+    let peer = null;       // null for a host whose room is open at the relay alone
+    let hostLink = null;   // host: the room's place at the relay, for guests who can't link directly
     let guestConn = null;
     let peerLoading = null;
+    let relayLoading = null;
     // Host only.
     const room = { phase: 'lobby', code: '', seats: [], level: 'normal', inst: null, banner: '', skip: '', winner: -1 };
     let runId = 0;
@@ -368,14 +393,29 @@
           const s = document.createElement('script');
           s.src = PEER_SRC;
           s.onload = () => resolve();
-          s.onerror = () => { peerLoading = null; s.remove(); reject(Object.assign(new Error('offline'), { type: 'offline' })); };
+          s.onerror = () => { peerLoading = null; s.remove(); reject(typed('offline')); };
           document.head.append(s);
         });
       }
       return peerLoading;
     }
 
-    function openPeer(id) {
+    // The relay's client is only fetched when a room is opened or joined.
+    function loadRelay() {
+      if (window.DetourRelay) return Promise.resolve();
+      if (!relayLoading) {
+        relayLoading = new Promise((resolve, reject) => {
+          const s = document.createElement('script');
+          s.src = RELAY_SRC;
+          s.onload = () => { if (window.DetourRelay) resolve(); else { relayLoading = null; reject(typed('relay')); } };
+          s.onerror = () => { relayLoading = null; s.remove(); reject(typed('relay')); };
+          document.head.append(s);
+        });
+      }
+      return relayLoading;
+    }
+
+    function openPeer(id, ms) {
       return new Promise((resolve, reject) => {
         const p = id ? new window.Peer(id) : new window.Peer();
         let settled = false;
@@ -385,7 +425,7 @@
           clearTimeout(timer);
           if (ok) resolve(p); else { p.destroy(); reject(value); }
         };
-        const timer = setTimeout(() => finish(false, Object.assign(new Error('timeout'), { type: 'timeout' })), 15000);
+        const timer = setTimeout(() => finish(false, typed('timeout')), ms || 15000);
         p.on('open', () => finish(true));
         p.on('error', (err) => finish(false, err));
       });
@@ -400,7 +440,7 @@
       if (type === 'removed') return 'The host removed you from the table.';
       if (type === 'old') return 'You and the host have different versions of the game. Both refresh the page, then try again.';
       if (type === 'browser-incompatible') return "This browser can't make the direct connection online play needs.";
-      return "Couldn't connect. Some school and office networks block direct connections; try another network or a phone hotspot.";
+      return "Couldn't connect. Check your internet connection and try again. A few networks block online play altogether; another network or a phone hotspot gets round that.";
     }
 
     const inviteUrl = (code) => location.origin + location.pathname + '?room=' + code;
@@ -419,31 +459,124 @@
       if (role !== 'host' || room.code || opening) return;
       opening = true;
       paintInvite('Creating a room…');
+      let made = null;
+      let sock = null;
+      let code = '';
       try {
-        if (!navigator.onLine) throw Object.assign(new Error('offline'), { type: 'offline' });
-        await loadPeer();
-        let made = null;
-        let code = '';
-        for (let n = 0; n < 4 && !made; n++) {
+        if (!navigator.onLine) throw typed('offline');
+        // A room is open two ways: for direct links, and at the relay. Either is enough to play.
+        let direct = !FORCE_RELAY;
+        let relayed = true;
+        if (direct) { try { await within(loadPeer(), DIRECT_WAIT); } catch { direct = false; } }
+        try { await within(loadRelay(), DIRECT_WAIT); } catch { relayed = false; }
+        for (let n = 0; n < 4 && !made && !sock && (direct || relayed); n++) {
           code = Array.from({ length: 4 }, () => LETTERS[Math.floor(Math.random() * LETTERS.length)]).join('');
-          try { made = await openPeer(PREFIX + code); } catch (err) { if (!err || err.type !== 'unavailable-id') throw err; }
+          if (direct) {
+            try { made = await openPeer(PREFIX + code, DIRECT_WAIT); } catch (err) {
+              if (err && err.type === 'unavailable-id') continue;
+              direct = false;
+            }
+          }
+          if (relayed) {
+            try { sock = await window.DetourRelay.open('host', PREFIX + code, { max: MAX - 1 }); } catch (err) {
+              if (err && err.type === 'unavailable-id') {
+                // Another table has this code at the relay, and a guest sent there would sit down at
+                // the wrong one. Start again with a new code.
+                if (made) { made.destroy(); made = null; }
+                continue;
+              }
+              relayed = false;
+            }
+          }
         }
-        if (!made) throw new Error('no free code');
-        if (role !== 'host') { made.destroy(); opening = false; return; }
-        peer = made;
-        room.code = code;
-        peer.on('connection', accept);
-        // Losing the sign-up service doesn't break a running game, but anyone joining needs it back.
-        peer.on('disconnected', () => { const p = peer; setTimeout(() => { if (peer === p && p && !p.destroyed) p.reconnect(); }, 1000); });
-        peer.on('error', () => { /* a guest failing to reach us is theirs to report */ });
-        try { history.replaceState(null, '', location.pathname); } catch { /* keeps the address */ }
+        if (!made && !sock) throw typed(navigator.onLine ? 'relay' : 'offline');
       } catch (err) {
         opening = false;
         paintInvite(explain(err));
         return;
       }
       opening = false;
+      // This device joined someone else's table while its own room was being made.
+      if (role !== 'host') {
+        if (made) made.destroy();
+        if (sock) sock.close();
+        return;
+      }
+      peer = made;
+      room.code = code;
+      if (peer) {
+        peer.on('connection', accept);
+        // Losing the sign-up service doesn't break a running game, but anyone joining needs it back.
+        peer.on('disconnected', () => { const p = peer; setTimeout(() => { if (peer === p && p && !p.destroyed) p.reconnect(); }, 1000); });
+        peer.on('error', () => { /* a guest failing to reach us is theirs to report */ });
+      }
+      // With no place at the relay yet, keep trying for one: some guests can join no other way.
+      if (sock) hostRelay(sock); else reopenRelay(0);
+      try { history.replaceState(null, '', location.pathname); } catch { /* keeps the address */ }
       sync();
+    }
+
+    // Every guest at the relay talks to the host down the host's one socket. Each is handed to
+    // accept() as a connection of its own, and what arrives is passed to the right one by the id
+    // the guest put on it. The id only picks the connection; who sits where is still decided by
+    // the token in 'hello'.
+    function hostRelay(link) {
+      hostLink = link;
+      const guests = new Map();   // relay id -> that guest's connection
+      const shut = (id) => {
+        const c = guests.get(id);
+        if (!c) return;
+        guests.delete(id);
+        c.open = false;
+        c.fire('close');
+      };
+      link.on('peer', (on, id) => {
+        if (!id) return;
+        // Arriving twice means the guest joined again; the old connection is dead either way.
+        shut(id);
+        if (!on) return;
+        const h = { data: [], close: [], error: [] };
+        const c = {
+          relay: true, open: true, peer: id,
+          on(type, fn) { if (h[type]) h[type].push(fn); },
+          send(msg) { if (c.open) link.send(msg, id); },
+          // The relay keeps the guest's socket; the host just stops listening to it.
+          close() { if (guests.get(id) === c) shut(id); },
+          fire(type, v) { h[type].slice().forEach((fn) => fn(v)); },
+        };
+        guests.set(id, c);
+        accept(c);
+      });
+      link.on('data', (msg) => {
+        const c = typeof msg.g === 'string' ? guests.get(msg.g) : null;
+        if (c && c.open) c.fire('data', msg.m);
+      });
+      link.on('close', () => {
+        Array.from(guests.keys()).forEach(shut);
+        if (hostLink !== link) return;
+        hostLink = null;
+        reopenRelay(0);
+      });
+    }
+
+    // Takes the room's place at the relay again after losing it (or never getting it).
+    function reopenRelay(tries) {
+      const code = room.code;
+      const mine = () => role === 'host' && !hostLink && room.code === code && !!code;
+      setTimeout(() => {
+        if (!mine()) return;
+        loadRelay().then(() => window.DetourRelay.open('host', PREFIX + code, { max: MAX - 1 })).then((link) => {
+          if (!mine()) { link.close(); return; }
+          hostRelay(link);
+        }, () => {
+          if (tries < 5) { reopenRelay(tries + 1); return; }
+          if (!mine() || peer) return;
+          // The relay was this room's only way in, so the code is no use to anyone now.
+          room.code = '';
+          sync();
+          if (room.phase === 'lobby') paintInvite('Lost the connection to the room. Press Invite friends for a new code.');
+        });
+      }, 2500 * (tries + 1));
     }
 
     function accept(c) {
@@ -518,6 +651,7 @@
         try { c.send({ t: 'bye' }); } catch { /* already gone */ }
         try { c.close(); } catch { /* already closed */ }
       }
+      if (hostLink) { const l = hostLink; hostLink = null; l.close(); }
       if (peer) { try { peer.destroy(); } catch { /* already gone */ } }
       peer = null;
     }
@@ -543,10 +677,32 @@
       joinBtn.disabled = true;
       let p = null;
       try {
-        if (!navigator.onLine) throw Object.assign(new Error('offline'), { type: 'offline' });
-        await loadPeer();
-        p = await openPeer();
-        const c = await connect(p, code);
+        if (!navigator.onLine) throw typed('offline');
+        let c = null;
+        let why = null;
+        if (!FORCE_RELAY) {
+          try {
+            await within(loadPeer(), DIRECT_WAIT);
+            p = await openPeer(undefined, DIRECT_WAIT);
+            c = await connect(p.connect(PREFIX + code, { reliable: true }), code, DIRECT_WAIT, p);
+          } catch (err) {
+            if (p) { try { p.destroy(); } catch { /* already gone */ } }
+            p = null;
+            if (err && REFUSALS.includes(err.type)) throw err;
+            why = err;
+          }
+        }
+        // No direct link: meet the host at the relay instead.
+        if (!c) {
+          try {
+            await within(loadRelay(), DIRECT_WAIT);
+            c = await connect(relayConn(await window.DetourRelay.open('guest', PREFIX + code, { id: RELAY_ID })), code, 8000);
+          } catch (err) {
+            // If the relay couldn't be reached at all, what the direct try found out says more.
+            const blind = !err || err.type === 'relay' || err.type === 'timeout';
+            throw blind && why && (why.type === 'peer-unavailable' || why.type === 'offline') ? why : err;
+          }
+        }
         stopGame();
         closeNet();
         role = 'guest';
@@ -564,9 +720,31 @@
       }
     }
 
-    function connect(p, code) {
+    // A guest's place at the relay, shaped like a direct connection so connect() can use either.
+    // Everything sent carries this device's relay id, which is how the host knows whose it is.
+    function relayConn(link) {
+      const h = { data: [], close: [], error: [] };
+      const c = {
+        relay: true, open: true,
+        on(type, fn) { if (type === 'open') fn(); else if (h[type]) h[type].push(fn); },
+        send(msg) { if (c.open) link.send({ g: RELAY_ID, m: msg }); },
+        close() { c.open = false; link.close(); },
+      };
+      const gone = () => {
+        if (!c.open) return;
+        c.close();
+        h.close.slice().forEach((fn) => fn());
+      };
+      link.on('data', (msg) => { if (c.open) h.data.slice().forEach((fn) => fn(msg)); });
+      link.on('end', gone);     // the host left the room
+      link.on('close', gone);
+      return c;
+    }
+
+    // Says hello down a new link (direct or relayed) and waits for the host to seat this player.
+    // p is the PeerJS peer of a direct link.
+    function connect(c, code, ms, p) {
       return new Promise((resolve, reject) => {
-        const c = p.connect(PREFIX + code, { reliable: true });
         let settled = false;
         const finish = (ok, value) => {
           if (settled) return;
@@ -574,15 +752,18 @@
           clearTimeout(timer);
           if (ok) resolve(c); else { try { c.close(); } catch { /* already closed */ } reject(value); }
         };
-        const timer = setTimeout(() => finish(false, Object.assign(new Error('timeout'), { type: 'timeout' })), 15000);
-        p.on('error', (err) => { if (err && err.type === 'peer-unavailable') finish(false, err); });
-        c.on('open', () => c.send({ t: 'hello', v: VERSION, name: myName(), token }));
+        const timer = setTimeout(() => finish(false, typed('timeout')), ms);
+        if (p) p.on('error', (err) => { if (err && err.type === 'peer-unavailable') finish(false, err); });
         c.on('data', (msg) => {
           if (!msg || typeof msg !== 'object') return;
           if (msg.t === 'no') {
             const err = Object.assign(new Error(String(msg.why)), { type: String(msg.why) });
             if (!settled) finish(false, err);
-            else if (c === guestConn) { guestConn = null; goLocal(explain(err)); }
+            else if (c === guestConn) {
+              guestConn = null;
+              try { c.close(); } catch { /* already closed */ }
+              goLocal(explain(err));
+            }
             return;
           }
           if (msg.t === 'hi') { finish(true); return; }
@@ -591,11 +772,12 @@
           }
         });
         const gone = () => {
-          if (!settled) finish(false, Object.assign(new Error('closed'), { type: 'closed' }));
+          if (!settled) finish(false, typed('closed'));
           else if (c === guestConn) { guestConn = null; goLocal('The host left the table, or the connection dropped. Join again with the same code to take your seat back.'); codeInput.value = code; }
         };
         c.on('close', gone);
         c.on('error', gone);
+        c.on('open', () => c.send({ t: 'hello', v: VERSION, name: myName(), token }));
       });
     }
 

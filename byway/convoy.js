@@ -4,10 +4,16 @@
 // full snapshot after each change, so a player who drops and comes back simply picks up the
 // latest snapshot.
 //
-// Players reach the host one of two ways. First choice is a direct browser-to-browser link
+// Players reach the host one of three ways. First choice is a direct browser-to-browser link
 // (WebRTC, set up through the free public PeerJS service). Many phone and school networks
-// block those, so anyone who can't get one falls back to a relay: short messages posted to
-// and read from the free public ntfy.sh service, which is ordinary web traffic.
+// block those, so anyone who can't get one meets the host at the site's own relay instead
+// (../relay.js and worker/duo-relay.js): a secure web socket, which is ordinary web traffic.
+// The last resort, for when that relay can't be reached either, is the free public ntfy.sh
+// service. It only allows each network a small number of messages, which a whole school shares
+// and a convoy soon uses up, so it is never the first choice.
+//
+// A player who loses the host keeps trying all three ways for a couple of minutes before
+// giving up, and the host keeps its own places (PeerJS and the relay) open the same way.
 
 var BywayConvoy = (() => {
   'use strict';
@@ -26,6 +32,8 @@ var BywayConvoy = (() => {
   const LETTERS = 'ABCDEFGHJKLMNPQRSTUVWXYZ';   // no I or O: they read as 1 and 0
 
   const FORCE_RELAY = new URLSearchParams(location.search).has('relay');
+  const RETRY_WAITS = [1000, 2000, 3000, 5000, 5000, 8000];   // between a guest's attempts to get back to the host
+  const typed = (type) => Object.assign(new Error(type), { type });
   const BY_ID = new Map(PROMPTS.map((p) => [p.id, p]));
 
   // Players must hold the same question bank, or answer numbers would mean different things.
@@ -155,6 +163,106 @@ var BywayConvoy = (() => {
     return es;
   }
 
+  // ---------- the site's own relay ----------
+  // A web socket room (worker/duo-relay.js). The host holds one socket that every relayed
+  // player's messages arrive on, each carrying its sender's id.
+
+  let relayLoading = null;
+  function loadRelay() {
+    if (window.DetourRelay) return Promise.resolve();
+    if (!relayLoading) {
+      relayLoading = new Promise((resolve, reject) => {
+        const s = document.createElement('script');
+        s.src = '../relay.js';
+        s.onload = () => resolve();
+        s.onerror = () => { relayLoading = null; s.remove(); reject(typed('relay')); };
+        document.head.append(s);
+      });
+    }
+    return relayLoading;
+  }
+
+  // Host: takes the convoy's place at the relay, and takes it again whenever it is lost.
+  const socketConns = new Map();   // player id -> the stand-in for their connection
+  function hostSocket(tries) {
+    const mine = host, room = code;
+    const again = (n) => setTimeout(() => { if (host === mine && !mine.socket) hostSocket(n); }, Math.min(60000, 2500 * (n + 1)));
+    loadRelay().then(() => DetourRelay.open('host', PREFIX + room, { max: MAX_PLAYERS - 1 })).then((sock) => {
+      if (host !== mine) { sock.close(); return; }
+      mine.socket = sock;
+      const forget = (id) => {
+        const conn = socketConns.get(id);
+        if (!conn || conn.sock !== sock) return;
+        conn.open = false;
+        socketConns.delete(id);
+        dropped(conn);
+      };
+      sock.on('data', (msg) => {
+        const id = String(msg.pid || '').slice(0, 24);
+        if (!id || id === pid) return;
+        let conn = socketConns.get(id);
+        if (!conn || conn.sock !== sock) {
+          conn = { sock, open: true, send(m) { sock.send(m, id); }, close() { /* the socket is everyone's */ } };
+          socketConns.set(id, conn);
+        }
+        fromGuest(conn, msg);
+      });
+      sock.on('peer', (on, id) => { if (!on) forget(id); });
+      sock.on('close', () => {
+        if (host !== mine) return;
+        mine.socket = null;
+        for (const id of [...socketConns.keys()]) forget(id);
+        again(0);
+      });
+    }, (err) => {
+      // Another convoy has this code at the relay: direct links and the public relay still work.
+      if (host === mine && !(err && err.type === 'unavailable-id')) again(tries + 1);
+    });
+  }
+
+  // Guest: resolves once the host has sent a first snapshot through the relay.
+  function connectSocket() {
+    return loadRelay().then(() => DetourRelay.open('guest', PREFIX + code, { id: pid })).then((sock) => new Promise((resolve, reject) => {
+      let settled = false;
+      const socketLink = {
+        open: true,
+        send(msg) { sock.send({ ...msg, pid }); },
+        close() { this.open = false; sock.close(); },
+      };
+      const hello = () => sock.send({ t: 'hello', pid, name: myName, bank: BANK });
+      const fail = (type) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        socketLink.close();
+        reject(typed(type));
+      };
+      const timer = setTimeout(() => fail('timeout'), 8000);
+      sock.on('data', (msg) => {
+        if (!settled) {
+          if (msg.t === 'full' || msg.t === 'old') { fail(msg.t); return; }
+          if (msg.t !== 'snap') return;
+          settled = true;
+          clearTimeout(timer);
+          link = socketLink;
+          snap = msg;
+          if (!missing()) applyAdds(snap.adds);
+          resolve();
+          return;
+        }
+        if (link === socketLink) fromHost(msg);
+      });
+      // The host lost its place and took it again: it has to hear from us to know we are still here.
+      sock.on('back', hello);
+      sock.on('close', () => {
+        socketLink.open = false;
+        if (!settled) fail('closed');
+        else if (link === socketLink) lostHost();
+      });
+      hello();
+    }));
+  }
+
   // ---------- connecting ----------
 
   let peerLoading = null;
@@ -172,7 +280,7 @@ var BywayConvoy = (() => {
     return peerLoading;
   }
 
-  function openPeer(id) {
+  function openPeer(id, wait) {
     return new Promise((resolve, reject) => {
       const p = id ? new Peer(id) : new Peer();
       let settled = false;
@@ -182,7 +290,7 @@ var BywayConvoy = (() => {
         clearTimeout(timer);
         if (ok) resolve(p); else { p.destroy(); reject(value); }
       };
-      const timer = setTimeout(() => finish(false, Object.assign(new Error('timeout'), { type: 'timeout' })), 15000);
+      const timer = setTimeout(() => finish(false, Object.assign(new Error('timeout'), { type: 'timeout' })), wait || 15000);
       p.on('open', () => finish(true));
       p.on('error', (err) => finish(false, err));
     });
@@ -217,10 +325,18 @@ var BywayConvoy = (() => {
     host = { players: new Map(), ids: [], i: 0, phase: 'lobby', round: 0, deadline: 0, timer: 0, relay: null, relayTimer: 0 };
     host.players.set(pid, { pid, name: myName, score: 0, results: [], here: true, conn: null, pick: undefined });
     host.relay = relayListen('up', fromRelay);
+    hostSocket(0);
     if (made) {
       made.on('connection', accept);
-      // Losing the sign-up service doesn't break players already connected, but new ones need it back.
-      made.on('disconnected', () => { setTimeout(() => { if (peer === made && !made.destroyed) made.reconnect(); }, 1000); });
+      // Losing the sign-up service doesn't break players already connected, but anyone joining or
+      // coming back needs it, so keep asking for the place back until it is given.
+      let asking = false;
+      const reclaim = (n) => setTimeout(() => {
+        if (peer !== made || made.destroyed || !made.disconnected) { asking = false; return; }
+        try { made.reconnect(); } catch { /* tried again below */ }
+        reclaim(n + 1);
+      }, Math.min(15000, 1000 * (n + 1)));
+      made.on('disconnected', () => { if (!asking) { asking = true; reclaim(0); } });
       made.on('error', () => { /* a guest failing to reach us is their problem to report */ });
     }
     enter();
@@ -230,23 +346,39 @@ var BywayConvoy = (() => {
   async function startJoining(joinCode) {
     if (!navigator.onLine) throw Object.assign(new Error('offline'), { type: 'offline' });
     code = joinCode;
-    let direct = false;
-    try {
-      if (FORCE_RELAY) throw new Error('relay only');
-      await loadPeer();
-      peer = await openPeer();
-      peer.on('error', (err) => { if (onPeerError) onPeerError(err); });
-      await connect(DIRECT_WAIT);
-      direct = true;
-    } catch (err) {
-      if (peer) { peer.destroy(); peer = null; }
-      if (err && (err.type === 'full' || err.type === 'old')) throw err;
-    }
-    if (!direct) await connectRelay();
+    await reach();
     role = 'guest';
     session.set('convoy', code);
     enter();
     render();
+  }
+
+  // Gets to the host whichever way works: a direct link, then the site's relay, then the public one.
+  // A refusal from the host (full, or a different version) is final and isn't tried another way.
+  async function reach() {
+    const final = (err) => err && (err.type === 'full' || err.type === 'old');
+    try {
+      if (FORCE_RELAY) throw new Error('relay only');
+      await loadPeer();
+      if (!peer || peer.destroyed || peer.disconnected) {
+        if (peer) peer.destroy();
+        peer = null;
+        peer = await openPeer(undefined, DIRECT_WAIT);
+        peer.on('error', (err) => { if (onPeerError) onPeerError(err); });
+      }
+      await connect(DIRECT_WAIT);
+      return;
+    } catch (err) {
+      if (peer) { peer.destroy(); peer = null; }
+      if (final(err)) throw err;
+    }
+    try {
+      await connectSocket();
+      return;
+    } catch (err) {
+      if (final(err)) throw err;
+    }
+    await connectRelay();
   }
 
   // Resolves once the host has sent a first snapshot.
@@ -343,37 +475,29 @@ var BywayConvoy = (() => {
     else if (msg.t === 'end') over('The host ended the convoy.');
   }
 
+  // The link to the host went. Try every way back, several times over, before calling it lost:
+  // a host whose phone slept for a moment, or whose own connection blinked, is soon there again.
   function lostHost() {
     if (role !== 'guest') return;
     link = null;
     clearTimeout(retryTimer);
-    if (retries >= 2) {
-      // The direct link won't come back: carry on through the relay if the host is still there.
-      retries = 0;
-      if (peer) { peer.destroy(); peer = null; }
-      connectRelay().then(() => { if (role === 'guest') { toast('Back in the convoy'); render(); } },
-        () => { if (role === 'guest') over('Lost the connection to the host.'); });
-      return;
-    }
-    retries++;
-    if (retries === 1) toast('Connection lost. Reconnecting…');
+    if (retries >= RETRY_WAITS.length) { over('Lost the connection to the host.'); return; }
+    if (retries === 0) toast('Connection lost. Reconnecting…');
+    const wait = RETRY_WAITS[retries++];
     retryTimer = setTimeout(async () => {
       if (role !== 'guest') return;
       try {
-        if (peer.destroyed || peer.disconnected) {
-          peer.destroy();
-          peer = await openPeer();
-          peer.on('error', (err) => { if (onPeerError) onPeerError(err); });
-        }
-        if (role !== 'guest') return;
-        await connect();
-        retries = 0;
-        toast('Back in the convoy');
-        render();
+        await reach();
       } catch {
-        lostHost();
+        if (role === 'guest' && !link) lostHost();
+        return;
       }
-    }, 1500);
+      // The convoy was left while this was in the air: let go of what it found.
+      if (role !== 'guest') { if (link && link.close) { try { link.close(); } catch { /* already closed */ } } link = null; return; }
+      retries = 0;
+      toast('Back in the convoy');
+      render();
+    }, wait);
   }
 
   function send(msg) {
@@ -631,9 +755,15 @@ var BywayConvoy = (() => {
       if (viaRelay) relaySend('dn', { t: 'end' });
       if (host.relay) host.relay.close();
       relayConns.clear();
+      const sock = host.socket;
+      if (sock) setTimeout(() => sock.close(), 400);   // after the goodbye has gone
+      host.socket = null;
+      socketConns.clear();
     } else if (link && link.open) {
       try { link.send({ t: 'bye' }); } catch { /* gone already */ }
-      if (link.relay) link.close();
+      const old = link;
+      if (old.relay) old.close();
+      else if (!old.peer) setTimeout(() => old.close(), 400);   // a relay socket: after the goodbye has gone
     }
     const old = peer;
     if (old) setTimeout(() => old.destroy(), 400);   // give the goodbye a moment to leave

@@ -100,13 +100,17 @@
   }
 
   // ---------- themes ----------
-  // A trip can be on one subject. The question writer does the work, so themes need the relay;
-  // football alone also has built-in questions to fall back on.
+  // A trip can be on one subject, or shared between a few. The question writer does the work, so
+  // themes need the relay; football alone also has built-in questions to fall back on.
 
   const THEMES = [
     ['', 'Anything'], ['football', 'Football'], ['film and television', 'Film & TV'], ['music', 'Music'], ['video games', 'Video games'],
     ['science', 'Science'], ['history', 'History'], ['geography', 'Geography'], ['food and drink', 'Food'],
   ];
+  // With six stops, three themes still get two questions each.
+  const MAX_THEMES = 3;
+  // The convoy screen cuts a trip's label off at this length, so a label is made to fit inside it.
+  const LABEL_MAX = 40;
   const themeKey = (t) => E.tokens(t).join(' ');
   // Letters, digits, spaces and a little punctuation, 40 characters at most (the relay cleans it again).
   // A theme that is really one of the presets becomes that preset.
@@ -118,20 +122,108 @@
   const themeLabel = (t) => (THEMES.find((x) => x[0] === t) || [t, t.charAt(0).toUpperCase() + t.slice(1)])[1];
   const isFootball = (t) => FOOTBALL.length >= STOPS && ['football', 'soccer', 'football soccer', 'association football', 'footy'].includes(themeKey(t));
 
-  // The theme in force: fixed by the edition, or the player's last choice, or ?theme=… in the address.
-  const asked = new URLSearchParams(location.search).get('theme');
-  let theme = EDITION.lockTheme ? cleanTheme(EDITION.theme) : AI_URL ? cleanTheme(asked != null ? asked : store.get('theme', '')) : '';
-  if (asked != null && AI_URL && !EDITION.lockTheme) store.set('theme', theme);
+  // --- pure: selections ---
+  // These few functions touch nothing outside their arguments (and `shuffle`), so they can be tested alone.
+
+  // A selection from a list of themes: each one cleaned, blanks and repeats dropped, `max` at most.
+  // `same` gives two spellings of one theme the same key.
+  function pickThemes(list, clean, same, max) {
+    const out = [], keys = [];
+    for (const v of Array.isArray(list) ? list : []) {
+      const t = clean(v);
+      const key = t && (same(t) || t.toLowerCase());
+      if (!t || keys.includes(key) || out.length >= max) continue;
+      keys.push(key);
+      out.push(t);
+    }
+    return out;
+  }
+
+  // ?theme=… in the address: one theme as it always was, or several with commas between them.
+  const askedThemes = (param) => (param == null ? null : String(param).split(','));
+
+  // The saved selection. Before trips could have several themes, one was saved on its own under another name.
+  function savedThemes(list, old) {
+    if (Array.isArray(list)) return list;
+    return typeof old === 'string' && old ? [old] : [];
+  }
+
+  // n stops shared between k themes as evenly as they will go: 6 between 3 is 2, 2, 2 and 7 would be 3, 2, 2.
+  function splitStops(n, k) {
+    const out = [];
+    for (let i = 0; i < k; i++) out.push(Math.floor(n / k) + (i < n % k ? 1 : 0));
+    return out;
+  }
+
+  // What to ask the writer for: one request for each theme. `n` is the theme's share of the stops and
+  // `ask` how many questions to request. A theme sharing a trip asks for two to spare (the writer takes
+  // 8 at most): the writer often sends back fewer than asked, which would leave a gap in a small share.
+  // A trip with one theme or none is a single request for exactly n, as it always was.
+  function tripPlan(sel, n) {
+    if (sel.length < 2) return [{ theme: sel[0] || '', n, ask: n }];
+    return splitStops(n, sel.length).map((share, i) => ({ theme: sel[i], n: share, ask: Math.min(8, share + 2) }))
+      .filter((p) => p.n > 0);
+  }
+
+  // Each theme's questions dealt out a round at a time, so a trip moves between its themes instead
+  // of finishing one before starting the next. No theme comes up twice running where that can be helped.
+  function interleave(groups) {
+    const left = groups.map((g) => g.slice()), out = [];
+    let last = -1;
+    while (left.some((g) => g.length)) {
+      const round = shuffle(left.map((g, i) => i).filter((i) => left[i].length));
+      if (round.length > 1 && round[0] === last) [round[0], round[1]] = [round[1], round[0]];
+      for (const i of round) out.push(left[i].shift());
+      last = round[round.length - 1];
+    }
+    return out;
+  }
+
+  // "Football", "Football and Music", "Football, Film & TV and Music".
+  function listNames(names, word) {
+    if (names.length < 2) return names[0] || '';
+    return names.slice(0, -1).join(', ') + ' ' + (word || 'and') + ' ' + names[names.length - 1];
+  }
+
+  // A trip's label from its themes' names, no longer than `max`: the whole list if it fits, then
+  // "Football, Music + 1 more", then "Football + 2 more", and last the first name cut at a word.
+  function tripLabel(names, max) {
+    if (names.length < 2) return names[0] || '';
+    const full = listNames(names);
+    if (full.length <= max) return full;
+    const more = (keep) => ' + ' + (names.length - keep) + ' more';
+    for (let keep = names.length - 1; keep >= 1; keep--) {
+      const s = names.slice(0, keep).join(', ') + more(keep);
+      if (s.length <= max) return s;
+    }
+    const room = max - more(1).length - 1;
+    const first = names[0];
+    let cut = first.slice(0, room);
+    if (first[room] !== ' ' && cut.lastIndexOf(' ') > 0) cut = cut.slice(0, cut.lastIndexOf(' '));
+    return cut.trim() + '…' + more(1);
+  }
+
+  // --- end pure ---
+
+  const selection = (list) => pickThemes(list, cleanTheme, themeKey, MAX_THEMES);
+
+  // The themes in force: fixed by the edition, or the player's last choice, or ?theme=… in the address.
+  const asked = askedThemes(new URLSearchParams(location.search).get('theme'));
+  let themes = EDITION.lockTheme ? selection([EDITION.theme])
+    : AI_URL ? selection(asked || savedThemes(store.get('themes', null), store.get('theme', ''))) : [];
+  // Saved when the address chose, and once to carry an older single theme over to the new list.
+  if (AI_URL && !EDITION.lockTheme && (asked || !Array.isArray(store.get('themes', null)))) store.set('themes', themes);
 
   let themeTimer = 0;
-  function setTheme(v) {
-    const t = cleanTheme(v);
-    if (t === theme) return;
-    theme = t;
-    store.set('theme', t);
+  function setThemes(list) {
+    const next = selection(list);
+    if (next.join('|') === themes.join('|')) return;
+    themes = next;
+    store.set('themes', next);
     // The right trip starts being written once the choice has settled, not on every tap along the row.
+    // Someone gathering several themes is given a little longer between taps.
     clearTimeout(themeTimer);
-    themeTimer = setTimeout(prepareTrip, 900);
+    themeTimer = setTimeout(prepareTrip, next.length > 1 ? 1400 : 900);
   }
 
   // Recently written questions, kept apart for each theme so the writer is told the right ones to avoid.
@@ -150,9 +242,9 @@
     store.set('aiSeenBy', next);
   }
 
-  // Gives { list, themed }: the written questions, and whether they are on the theme asked for.
-  async function writeTrip(t) {
-    const out = await post('/trip', t ? { n: STOPS, avoid: recent(t), theme: t } : { n: STOPS, avoid: recent('') }, 45000);
+  // Gives { list, themed }: n written questions, and whether they are on the theme asked for.
+  async function writeTrip(t, n) {
+    const out = await post('/trip', t ? { n, avoid: recent(t), theme: t } : { n, avoid: recent('') }, 45000);
     const list = [];
     for (const x of Array.isArray(out.questions) ? out.questions : []) {
       try {
@@ -165,20 +257,49 @@
   }
 
   // A trip is written ahead on the home and result screens, so starting usually doesn't wait.
-  // Trips are kept by theme: one written for "anything" is never handed to a football trip.
+  // It is kept in pieces, one for each theme and the number asked of it: questions written for
+  // "anything" are never handed to a football trip, and a trip of several themes is one request each,
+  // sent together. A piece outlives a change of mind, so taking one theme off and putting it back,
+  // or swapping one of three, only writes what is new.
   const ahead = new Map();
-  function prepareTrip() {
-    if (!AI_URL || ahead.has(theme)) return;
-    for (const k of [...ahead.keys()]) if (ahead.size >= 2) ahead.delete(k);   // the last other theme is kept in case the player goes back
-    const t = theme;
-    const job = writeTrip(t).catch(() => null);
-    ahead.set(t, job);
-    // A trip that failed isn't kept: the next visit to the home screen tries again.
-    job.then((got) => { if (!got && ahead.get(t) === job) ahead.delete(t); });
+  const pieceKey = (p) => p.theme + '|' + p.ask;
+  function prepareTrip(n) {
+    if (!AI_URL) return;
+    const plan = tripPlan(themes, n > 0 ? n : STOPS);
+    // Pieces of other selections: only the last few are kept, in case the player goes back.
+    const wanted = plan.map(pieceKey);
+    const others = [...ahead.keys()].filter((k) => !wanted.includes(k));
+    while (others.length > MAX_THEMES) ahead.delete(others.shift());   // oldest first
+    for (const p of plan) {
+      const key = pieceKey(p);
+      if (ahead.has(key)) continue;
+      const job = writeTrip(p.theme, p.ask).catch(() => null);
+      ahead.set(key, job);
+      // A piece that failed isn't kept: the next visit to the home screen tries again.
+      job.then((got) => { if (!got && ahead.get(key) === job) ahead.delete(key); });
+    }
   }
 
-  // Built-in questions for the theme in force: football has its own, everything else shares the general bank.
+  // The written pieces of a plan, in the plan's order: { list, themed } each, or null for one that failed.
+  // `alive` says whether the caller still wants them once they arrive; if not, this gives null.
+  async function collect(plan, n, alive) {
+    if (!AI_URL) return plan.map(() => null);
+    prepareTrip(n);
+    const jobs = plan.map((p) => ahead.get(pieceKey(p)));
+    const parts = await Promise.all(jobs);
+    if (alive && !alive()) return null;
+    plan.forEach((p, i) => { if (ahead.get(pieceKey(p)) === jobs[i]) ahead.delete(pieceKey(p)); });
+    return parts;
+  }
+
+  // Built-in questions for the themes in force: football has its own, everything else shares the general bank.
   function builtIn(n) {
+    if (themes.length > 1) {
+      const plan = tripPlan(themes, n);
+      const b = shared(plan, plan.map(() => null));
+      return { prompts: b.prompts, label: b.label };
+    }
+    const theme = themes[0] || '';
     return isFootball(theme) ? { prompts: draw(FOOTBALL, 'seenFootball', n), label: themeLabel(theme) } : { prompts: drawPrompts(n), label: '' };
   }
 
@@ -187,15 +308,11 @@
   // Gives { prompts, fresh, label, notice }: `label` names the theme the trip really is on, and
   // `notice` is what to tell the player when it isn't quite what was asked for.
   async function takeTrip(n, alive) {
-    const want = theme, name = themeLabel(want);
-    let got = null;
-    if (AI_URL) {
-      prepareTrip();
-      const waiting = ahead.get(want);
-      got = await waiting;
-      if (alive && !alive()) return null;
-      if (ahead.get(want) === waiting) ahead.delete(want);
-    }
+    const plan = tripPlan(themes, n);
+    const parts = await collect(plan, n, alive);
+    if (!parts) return null;
+    if (plan.length > 1) return shared(plan, parts);
+    const want = plan[0].theme, name = themeLabel(want), got = parts[0];
     const onTheme = !want || !!(got && got.themed);
     const football = isFootball(want);
     // General questions written in place of a football trip aren't used: football has a bank of its own.
@@ -212,6 +329,47 @@
     else if (!fresh.length) notice = `The question writer came back empty-handed. Playing the ${bank}.`;
     else if (short && want) notice = `Only ${fresh.length} ${name} ${fresh.length === 1 ? 'question' : 'questions'} could be written. The rest are from the ${bank}.`;
     return { prompts, fresh: fresh.length, label, notice };
+  }
+
+  // A trip shared between several themes, put together from each theme's written piece.
+  // A theme whose questions couldn't be written, or not enough of them, has its share made up from
+  // the bank (football's own for football, the general one otherwise) and the notice names it.
+  function shared(plan, parts) {
+    const used = [];   // every question in the trip so far: none is dealt twice
+    const groups = [], on = [], none = [], few = [];
+    let fresh = 0;
+    plan.forEach((p, i) => {
+      const got = parts[i], football = isFootball(p.theme);
+      const unused = (list) => list.filter((q) => !used.some((o) => o.id === q.id)).slice(0, p.n);
+      const themed = got && got.themed ? unused(got.list) : [];
+      // General questions the writer sent in place of a theme still fill its stops, except for
+      // football, which has a bank of its own.
+      const general = got && !got.themed && !football ? unused(got.list) : [];
+      if (themed.length) remember(p.theme, themed.map((q) => q.q));
+      if (general.length) remember('', general.map((q) => q.q));
+      const mine = themed.concat(general);
+      used.push(...mine);
+      const short = p.n - mine.length;
+      if (short) mine.push(...(football ? draw(FOOTBALL, 'seenFootball', short, used) : draw(PROMPTS, 'seen', short, used)));
+      used.push(...mine.slice(p.n - short));
+      groups.push(mine);
+      fresh += p.n - short;
+      if (themed.length || football) on.push(themeLabel(p.theme));
+      if (themed.length < p.n) (themed.length ? few : none).push(p.theme);
+    });
+    const fell = plan.map((p) => p.theme).filter((t) => none.includes(t) || few.includes(t));
+    let notice = null;
+    if (AI_URL && fell.length) {
+      const lost = fell.map(themeLabel);
+      const foot = fell.filter(isFootball).length;
+      const bank = foot === fell.length ? 'built-in football questions' : foot ? 'built-in football and general questions' : 'general questions';
+      if (parts.every((got) => !got)) notice = `The question writer is busy, so no ${listNames(lost, 'or')} questions could be written. Playing ${bank}.`;
+      else if (few.length) notice = `Not enough ${listNames(lost)} questions could be written, so the gaps are filled with ${bank}.`;
+      else notice = `No ${listNames(lost, 'or')} questions could be written, so those stops are ${bank}.`;
+    }
+    // A theme with nothing of its own in the trip is left out of the label, and "general" says what took its place.
+    const names = on.length && none.some((t) => !isFootball(t)) ? on.concat('general') : on;
+    return { prompts: interleave(groups), fresh, label: tripLabel(names, LABEL_MAX), notice };
   }
 
   // Asks the judge about an answer that isn't listed. Gives { name, tier, typed } when it counts,
@@ -341,7 +499,7 @@
     starting++;
     prepareTrip();
     const s = getStats();
-    const bank = isFootball(theme) ? FOOTBALL : PROMPTS;
+    const bank = themes.length === 1 && isFootball(themes[0]) ? FOOTBALL : PROMPTS;
     show('home',
       el('div', { class: 'eyebrow', text: EDITION.copy.eyebrow || 'Unlimited trivia trips' }),
       el('h2', { text: EDITION.copy.headline || 'Take the answer less travelled.' }),
@@ -358,29 +516,59 @@
     $('#startBtn').focus({ preventScroll: true });
   }
 
-  // The theme control on the home screen: a row of ready-made themes and a field for the player's own.
+  // The theme control on the home screen: a row of ready-made themes to switch on and off, and a field
+  // for the player's own, which joins the row as one more chip. A few can be chosen for one trip.
   // Themed trips are written by the relay, so without it (or in an edition with a fixed theme) there is no control.
   function themePicker() {
     if (!AI_URL || EDITION.lockTheme) return null;
     const own = el('input', {
       type: 'text', id: 'ownTheme', maxlength: '40', placeholder: 'Your own…', autocomplete: 'off',
-      spellcheck: 'false', enterkeyhint: 'done', 'aria-label': 'Your own theme',
+      spellcheck: 'false', enterkeyhint: 'done', 'aria-label': 'Add your own theme',
     });
-    const chips = THEMES.map(([value, label]) => el('button', { type: 'button', class: 'tchip', text: label, onclick: () => choose(value) }));
-    const paint = () => {
-      const mine = !THEMES.some((x) => x[0] === theme);
-      chips.forEach((b, i) => b.setAttribute('aria-pressed', String(THEMES[i][0] === theme)));
-      own.value = mine ? theme : '';
-      own.classList.toggle('on', mine);
+    const row = el('div', { class: 'tchips' });
+    const say = el('p', { class: 'themes-say', role: 'status' });
+    const full = () => { toast(`A trip takes up to ${MAX_THEMES} themes. Take one off to add another.`); };
+    const toggle = (value) => {
+      if (!value) setThemes([]);
+      else if (themes.includes(value)) setThemes(themes.filter((t) => t !== value));
+      else if (themes.length >= MAX_THEMES) full();
+      else setThemes(themes.concat(value));
+      paint(value);
     };
-    const choose = (v) => { setTheme(v); paint(); };
+    // The row is redrawn after each change. `focus` is the chip to hand the keyboard back to.
+    const paint = (focus) => {
+      const mine = themes.filter((t) => !THEMES.some((x) => x[0] === t));
+      const chips = THEMES.map(([value, label]) => [value, label, value ? themes.includes(value) : !themes.length, ''])
+        .concat(mine.map((t) => [t, themeLabel(t), true, ' own']))
+        .map(([value, label, pressed, cls]) => {
+          const b = el('button', { type: 'button', class: 'tchip' + cls, text: label, 'aria-pressed': String(pressed), onclick: () => toggle(value) });
+          b.value = value;
+          return b;
+        });
+      row.replaceChildren(...chips, own);
+      // A theme of the player's own that was just taken off has no chip left, so "Anything" stands in.
+      if (focus != null) (chips.find((b) => b.value === focus) || chips[0]).focus({ preventScroll: true });
+      const names = themes.map(themeLabel), left = MAX_THEMES - themes.length;
+      const each = tripPlan(themes, STOPS).map((p) => p.n);
+      say.textContent = !names.length ? `Questions on anything. Choose up to ${MAX_THEMES} themes for a trip of your own.`
+        : `${listNames(names)} trip` + (names.length < 2 ? '' : each.every((n) => n === each[0]) ? `, ${each[0]} questions each` : `, ${each.join(', ').replace(/, (\d+)$/, ' and $1')} questions`)
+          + (left ? `. ${left === 1 ? 'One more theme' : `Up to ${left} more themes`} can be added.` : '.');
+    };
     // "change" comes on Enter and on leaving the field, so tapping Start straight after typing still counts.
-    own.addEventListener('change', () => choose(own.value));
-    own.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); choose(own.value); } });
+    const add = () => {
+      const t = cleanTheme(own.value);
+      if (!t) { own.value = ''; return; }
+      if (!selection(themes.concat(t)).includes(t) && themes.length >= MAX_THEMES) { full(); return; }   // the typing is kept, to add once there is room
+      own.value = '';
+      setThemes(themes.concat(t));
+      paint();
+    };
+    own.addEventListener('change', add);
+    own.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); add(); } });
     paint();
-    return el('div', { class: 'themes', role: 'group', 'aria-label': 'Theme' },
-      el('span', { class: 'themes-lab', text: 'Theme' }),
-      el('div', { class: 'tchips' }, chips, own));
+    return el('div', { class: 'themes', role: 'group', 'aria-label': 'Themes' },
+      el('span', { class: 'themes-lab', text: 'Themes' }),
+      row, say);
   }
 
   let starting = 0;   // goes up whenever a pending start should be dropped
@@ -398,7 +586,7 @@
     trip = null;
     show('home loading',
       el('div', { class: 'eyebrow', text: 'Getting ready' }),
-      el('h2', { text: theme ? `Writing ${themeLabel(theme)} questions…` : 'Writing fresh questions…' }),
+      el('h2', { text: themes.length ? `Writing ${listNames(themes.map(themeLabel))} questions…` : 'Writing fresh questions…' }),
       el('p', { class: 'lede', text: 'A new set is written for every trip. This can take a few seconds.' }),
       el('div', { class: 'under' },
         el('button', { type: 'button', class: 'linkish', text: 'Play the built-in questions instead', onclick: stock })));
